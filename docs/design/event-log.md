@@ -22,32 +22,32 @@ Recommendation, argued in section 8: do not do the whole migration now. Finish t
 
 | What | Where it lives | Written by | Read by |
 | --- | --- | --- | --- |
-| Messages of a call or chat | `public.call_message` rows, `kind = 'message'`, one per message | `Session.append` ([memory.py:60-62](../../harness/memory.py)), via `Agent._add` ([agent.py:123-127](../../harness/agent.py)) | `Session.load` (memory.py:83-92), the live call view |
-| Compaction and undo | `call_message` rows, `kind = 'compaction'`, body is the whole new list | `Session.replace` (memory.py:64-66) | `Session.load`, which swaps in the list |
-| `CallState` | `call_message` rows, `kind = 'state'`, newest wins | `Session.put_state` (memory.py:68-70), from `_save` ([webhook.py:614-619](../../phone/webhook.py)) and `mark_state_ended` ([call_end.py:198-206](../../phone/call_end.py)) | `Session.last_state` (memory.py:72-75) |
-| Replay answer for a repeated webhook | Inside the newest state row, under the key `webhook` (`REPLAY_KEY`, webhook.py:151) | `_save` | `_earlier_reply` (webhook.py:588-611) |
-| Replay, second layer | In-process `_SeenIds`, 10,000 ids (webhook.py:238-254) | `create_app` and `_Live.respond` | the route in `create_app` |
-| Turn serialization | 64 in-process locks, picked by call id (webhook.py:169) | `_staged_reply`, `_call_ended` | same |
-| Operator approvals | Not stored. Recomputed from the message list by `pending_approvals` ([operator.py:202-233](../../harness/operator.py)); closed by a message starting `[approval apr_...]` (operator.py:120) | `Operator.place_call` and the other approval-opening tools; `Operator.decide` (operator.py:948) | `Operator.pending` (operator.py:935), `decide` |
+| Messages of a call or chat | `public.call_message` rows, `kind = 'message'`, one per message | `Session.append` ([memory.py:62-64](../../harness/memory.py)), via `Agent._add` ([agent.py:168-172](../../harness/agent.py)) | `Session.load` (memory.py:85-94), the live call view |
+| Compaction and undo | `call_message` rows, `kind = 'compaction'`, body is the whole new list | `Session.replace` (memory.py:66-68) | `Session.load`, which swaps in the list |
+| `CallState` | `call_message` rows, `kind = 'state'`, newest wins | `Session.put_state` (memory.py:70-72), from `_save` ([webhook.py:657-662](../../phone/webhook.py)) and `mark_state_ended` ([call_end.py:198-206](../../phone/call_end.py)) | `Session.last_state` (memory.py:74-77) |
+| Replay answer for a repeated webhook | Inside the newest state row, under the key `webhook` (`REPLAY_KEY`, webhook.py:153) | `_save` | `_earlier_reply` (webhook.py:631-654) |
+| Replay, second layer | In-process `_SeenIds`, 10,000 ids (webhook.py:237-253) | `create_app` and `_Live.respond` | the route in `create_app` |
+| Turn serialization | 64 in-process locks, picked by call id (webhook.py:168) | `_staged_reply`, `_call_ended` | same |
+| Operator approvals | Not stored. Recomputed from the message list by `pending_approvals` ([operator.py:220-256](../../harness/operator.py)); closed by a message starting `[approval apr_...]` (operator.py:137) | `Operator.place_call` and the other approval-opening tools; `Operator.decide` (operator.py:1224) | `Operator.pending` (operator.py:1211), `decide` |
 | Flags, consent, disputes, payment plans, attempts | Their own tables (`flags`, `call_attempt`, `payment_plan`, ...) | tools, `record_stop_in_db`, `record_call_end` | the dialer, the call view |
 | Compliance decisions | `public.audit_event`, a hash chain | `compliance/audit.py` | `uv run audit-verify`, the call view |
 | Call summary | `public.call_summary`, one row per call | `harness/call_summary.py` | the next call about the same debt |
-| What the model saw | Nowhere. The payload is rebuilt on each call by `Agent._payload` ([agent.py:148-161](../../harness/agent.py)) | n/a | n/a |
+| What the model saw | Nowhere. The payload is rebuilt on each call by `Agent._payload` ([agent.py:193-206](../../harness/agent.py)) | n/a | n/a |
 
 Messages and `CallState` already share one table and one sequence (`seq bigserial`), so the owner's worry about "several places" is more about the three groups below: the message list, the domain rows and the audit log, and the approvals that live only inside the message list.
 
 ### 1.2 Where information is destroyed or can drift
 
-1. **`replace()` after compaction.** `Agent.compact` ([agent.py:313-331](../../harness/agent.py)) builds a shorter list with `compact_messages` ([compact.py:129-145](../../harness/compact.py)) and saves it with `session.replace`. The stored effect is one `compaction` row with the whole new list. The old `message` rows stay. `load()` replays them and then lets the compaction row win (memory.py:90-91). So the originals are kept, but they are indistinguishable from messages that are still in play unless you diff lists. Nothing records which span the summary covers, or which summarizer call produced it.
-2. **`replace()` after an undo.** `Agent._undo_to` ([agent.py:129-136](../../harness/agent.py)) deletes from the in-memory list and calls `session.replace(self.messages)`. Same shape: the withdrawn turn's rows stay, a full-list row follows, and nothing says "these were withdrawn because the model call failed". The in-memory `_measured` token count is also dropped (agent.py:134) and never stored.
-3. **Two more `replace()` callers rewrite what was said.** `_model_turn` replaces the last assistant message with what the caller really heard when a sentence was blocked (webhook.py:790-795), `_tools_failed` replaces it with the fixed line (webhook.py:849-852), and `_send_stream` drops tool requests when the caller hangs up mid-reply (agent.py:241-247). The model's own text survives only as an earlier row.
+1. **`replace()` after compaction.** `Agent.compact` ([agent.py:362-380](../../harness/agent.py)) builds a shorter list with `compact_messages` ([compact.py:129-145](../../harness/compact.py)) and saves it with `session.replace`. The stored effect is one `compaction` row with the whole new list. The old `message` rows stay. `load()` replays them and then lets the compaction row win (memory.py:92-93). So the originals are kept, but they are indistinguishable from messages that are still in play unless you diff lists. Nothing records which span the summary covers, or which summarizer call produced it.
+2. **`replace()` after an undo.** `Agent._undo_to` ([agent.py:174-181](../../harness/agent.py)) deletes from the in-memory list and calls `session.replace(self.messages)`. Same shape: the withdrawn turn's rows stay, a full-list row follows, and nothing says "these were withdrawn because the model call failed". The in-memory `_measured` token count is also dropped (agent.py:179) and never stored.
+3. **Two more `replace()` callers rewrite what was said.** `_model_turn` replaces the last assistant message with what the caller really heard when a sentence was blocked (webhook.py:841-847), `_tools_failed` replaces it with the fixed line (webhook.py:901-904), and `_send_stream` drops tool requests when the caller hangs up mid-reply (agent.py:288-293). The model's own text survives only as an earlier row.
 4. **Approvals recomputed from chat history.** See 1.4.
-5. **State records mixed with messages.** `last_state()` and `header()` and `load()` each call `_records()`, which reads every row of the call (memory.py:72-92, 190-196). `last_state` filters the list in Python. The live view needs a correlated subquery per call to find the newest state (call_view.py, `LIST_SQL`).
-6. **The replay store.** The reply to the last webhook is a field inside the newest state row. It covers only the newest turn. A retry of an older webhook is not recognised by the durable layer (it relies on `_SeenIds`, which is per process and capped at 10,000). `mark_state_ended` copies the old `webhook` entry forward (call_end.py:204-206), which is correct today but shows how a state row doubles as a dedupe record. The code comment says as much about the process limit: "This only covers one server process" (webhook.py:166-168).
-7. **`last_state()` re-reads everything.** `PostgresSession.for_call` calls `_start`, which calls `_records()`, which loads every row (memory.py:94-98, 172-179). One staged turn does `for_call` plus `last_state` in `_earlier_reply`, `for_call` plus `load_state` in `_locked_turn`, and `load` when the `Agent` is built (agent.py:119): about five full reads of the call per turn. `call_end` reads again via `read_state` and `mark_state_ended`, each opening a session.
+5. **State records mixed with messages.** `last_state()` and `header()` and `load()` each call `_records()`, which reads every row of the call (memory.py:74-94, 192-198). `last_state` filters the list in Python. The live view needs a correlated subquery per call to find the newest state (call_view.py, `LIST_SQL`).
+6. **The replay store.** The reply to the last webhook is a field inside the newest state row. It covers only the newest turn. A retry of an older webhook is not recognised by the durable layer (it relies on `_SeenIds`, which is per process and capped at 10,000). `mark_state_ended` copies the old `webhook` entry forward (call_end.py:204-206), which is correct today but shows how a state row doubles as a dedupe record. The code comment says as much about the process limit: "This only covers one server process" (webhook.py:165-167).
+7. **`last_state()` re-reads everything.** `PostgresSession.for_call` calls `_start`, which calls `_records()`, which loads every row (memory.py:96-100, 175-181). One staged turn does `for_call` plus `last_state` in `_earlier_reply`, `for_call` plus `load_state` in `_locked_turn`, and `load` when the `Agent` is built (agent.py:160): about five full reads of the call per turn. `call_end` reads again via `read_state` and `mark_state_ended`, each opening a session.
 8. **The call view reads messages, not what happened.** `MESSAGES_SQL` ([call_view.py:181-185](../../harness/call_view.py)) takes the newest 500 `kind = 'message'` rows and `transcript()` ([call_view.py:103-141](../../harness/call_view.py)) turns each into a line. It ignores `compaction` rows. So the live view shows a turn that was later undone, and it shows the text the model wrote for a sentence that was blocked, not the line the caller heard (the corrected text is only in the later full-list row). It is a real drift: the screen can say something that is not in the history the model sees.
 9. **Nothing stops an edit.** The `call_message` migration says "Rows are only ever added", but unlike `audit_event` it has no trigger and no revoke ([20261112120000_call_message.sql](../../supabase/migrations/20261112120000_call_message.sql)). Append-only is a convention there.
-10. **The model's request is never kept.** `_payload` re-reads `instructions/system.md`, the stage file, the skills folder and `extra_context` (earlier call summaries) on every call, and the module docstring says they are "never stored in `self.messages`" (agent.py:8-13). `_record` keeps only the reply's content and tool calls (agent.py:190-200); usage, finish reason and the exact tool schemas are dropped.
+10. **The model's request is never kept.** `_payload` re-reads `instructions/system.md`, the stage file, the skills folder and `extra_context` (earlier call summaries) on every call, and the module docstring says they are "never stored in `self.messages`" (agent.py:8-13). `_record` keeps only the reply's content and tool calls (agent.py:235-245); usage, finish reason and the exact tool schemas are dropped.
 
 ### 1.3 What we cannot answer today
 
@@ -57,9 +57,9 @@ Messages and `CallState` already share one table and one sequence (`seq bigseria
 
 Verdict: **true in part, and it fails closed.**
 
-What the code does. `Operator.pending` is `pending_approvals(self.agent.messages)` (operator.py:935-936). That function scans the current message list for `tool` messages whose JSON has `status == needs_approval`, minus those closed by a later message starting `[approval ...]`. `Operator.__init__` builds a plain `Agent` with its default settings (operator.py, `self.agent = Agent(...)`; no `max_context_tokens`, `keep_head` or `keep_tail` is passed, and `harness/operator.py` and `harness/api.py` never mention compaction). The default `Agent` runs `_maybe_compact` before each user turn (agent.py:305-311) once the estimated next call passes 80 percent of 16,000 tokens. `compact_messages` keeps the first 2 and last 6 messages and replaces the middle with a prose summary (compact.py:88-107, 129-145).
+What the code does. `Operator.pending` is `pending_approvals(self.agent.messages)` (operator.py:1211-1212). That function scans the current message list for `tool` messages whose JSON has `status == needs_approval`, minus those closed by a later message starting `[approval ...]`. `Operator.__init__` builds a plain `Agent` with its default settings (operator.py, `self.agent = Agent(...)`; no `max_context_tokens`, `keep_head` or `keep_tail` is passed, and `harness/operator.py` and `harness/api.py` never mention compaction). The default `Agent` runs `_maybe_compact` before each user turn (agent.py:354-360) once the estimated next call passes 80 percent of 16,000 tokens. `compact_messages` keeps the first 2 and last 6 messages and replaces the middle with a prose summary (compact.py:88-107, 129-145).
 
-So an approval is lost when both hold: the chat grew past the line, and the `needs_approval` tool message sits in the summarised middle. Then `pending()` no longer lists it and `decide` raises `LookupError("no pending approval ...")` (operator.py:948 onward). The summary text may mention it, but nothing machine-readable survives.
+So an approval is lost when both hold: the chat grew past the line, and the `needs_approval` tool message sits in the summarised middle. Then `pending()` no longer lists it and `decide` raises `LookupError("no pending approval ...")` (operator.py:1224 onward). The summary text may mention it, but nothing machine-readable survives.
 
 What it does not do: it never approves, dials or writes by mistake. A lost approval just cannot be approved; the operator would ask again. The closing marker is always later than the opening message, so a surviving opening message always keeps its marker: a closed approval cannot come back to life. No test covers a compaction in the operator chat (`tests/harness/test_operator_chat.py` has none; compaction tests are in `tests/harness/test_compaction.py` and use the call agent). It needs a long operator chat to occur, so it is not likely in a demo, which is why "partly true" is the fair word.
 
@@ -151,13 +151,13 @@ Every event has `stream`, `seq`, `type`, `body`, `cause`, `schema_version`, `cre
 | `user_turn` | `text`, `source` (`caller` or `operator`) | The webhook for a caller turn (stop turn included); `Operator.chat` for the operator. `cause` is the `webhook_received` event. |
 | `request_sent` | `model`, `parts` (hashes of system prompt, stage prompt, extra context, skills menu, tool schemas), `from_seq`, `to_seq` (the message events it carried, after folds), `prompt_tokens_estimate` | `Agent._send` and `_send_stream`, just before the call. See 3.2. |
 | `model_reply` | `content`, `tool_calls`, `usage`, `finish_reason`, `streamed` | `Agent._record`. `cause` is the `request_sent` event. |
-| `reply_spoken` | `text`, `source` (`model` or `fixed`), `model_reply_seq` or null | The webhook after the sentence checks, or for a fixed line. Says what the caller heard. Replaces the `replace()` calls at webhook.py:795 and 852. |
+| `reply_spoken` | `text`, `source` (`model` or `fixed`), `model_reply_seq` or null | The webhook after the sentence checks, or for a fixed line. Says what the caller heard. Replaces the `replace()` calls at webhook.py:847 and 852. |
 | `sentence_blocked` | `sentence`, `rule_id`, `audit_seq` | `_model_turn` when `check_utterance` blocks. |
 | `tool_requested` | `tool_call_id`, `name`, `arguments` | `Agent._run_tools` before the tool runs. `cause` is the `model_reply`. |
 | `tool_outcome` | `tool_call_id`, `outcome`, `content`, `duration_ms` | `Agent._run_tools` after. `outcome` is one of the seven below. |
 | `state_changed` | `state` (the full `CallState.to_dict()`), `reason` | `_save`, `mark_state_ended`. Carries the whole state (about 250 bytes), so the fold is "newest wins". The stage move is visible in `state.stage`, so there is no separate stage event. |
 | `compaction` | `covers` (`from_seq`, `to_seq`), `summary_message`, `summarizer_request` (the request that wrote it), `tokens_before`, `tokens_after` | `Agent.compact`. Never removes anything. |
-| `compaction_failed` | `error` | `Agent.compact` when the summarizer raised (agent.py:320-322 keeps this only in memory today). |
+| `compaction_failed` | `error` | `Agent.compact` when the summarizer raised (agent.py:369-371 keeps this only in memory today). |
 | `withdrawn` | `from_seq`, `to_seq`, `reason` (`model_failed`, `client_closed`, `tool_failed`) | `Agent._undo_to` and the tool-request drop in `_send_stream`. |
 | `approval_opened` | `approval_id`, `action`, `debtor_id`, `name`, `details`, `tool_call_id` | The operator tool that opens one (`place_call`, `record_payment` and the others). `cause` is the `tool_outcome`. Phone numbers stay masked, as in the tool result today. |
 | `approval_closed` | `approval_id`, `decision` (`approved`, `denied`), `result` | `Operator.decide`. |
@@ -166,13 +166,13 @@ Every event has `stream`, `seq`, `type`, `body`, `cause`, `schema_version`, `cre
 | `webhook_replied` | `webhook_id`, `reply` | The webhook when the reply is final. `cause` is the `webhook_received`. |
 | `session_forked` | `from_stream`, `upto_seq` | Fork (3.7). First event of the new stream. |
 
-The seven tool outcomes, as the open tool-outcomes PR (#44, `harness/tool_outcome.py`) names them: `success`, `error`, `timeout`, `denied`, `aborted`, `not_started`, `unknown`. In this design they are values of one event type, not seven types, because every fold wants "the last word on this `tool_call_id`" and one type gives that with one lookup. What each means for the fold:
+The seven tool outcomes, as the merged tool-outcomes change (#44, `harness/tool_outcome.py`) names them: `success`, `error`, `timeout`, `denied`, `aborted`, `not_started`, `unknown`. In this design they are values of one event type, not seven types, because every fold wants "the last word on this `tool_call_id`" and one type gives that with one lookup. What each means for the fold:
 
 - `success`, `error`, `timeout`, `denied`: the model is shown the content, as a `tool` message.
 - `aborted` and `not_started`: the tool did not run (the turn was cancelled, or an earlier call in the batch ended `unknown` or aborted).
 - `unknown`: nobody can tell whether the tool ran. It is the outcome written at resume when a `tool_requested` has no `tool_outcome` (3.6). A tool with a side effect is never run again because of it. On a live call #44 treats it like a failed save: the fixed line and a hang up, for a person to check; in the operator chat the action is never marked done and never rerun. The fold only records the outcome; what is said is decided by that code, not by the log.
 
-This replaces `unanswered_tool_calls` and its placeholder `INTERRUPTED` string (memory.py:50, 199-207), which says "it may not have run" in free text.
+The merged tool-outcomes change already adds an `unknown` result on load for a request with no answer (`unanswered_tool_calls`, memory.py:201-213, with `INTERRUPTED` in `harness/tool_outcome.py`). In the log that becomes an event, so the record of the gap is kept as data and not only as a message the model reads.
 
 ### 2.4 Who writes what: a diagram
 
@@ -262,7 +262,7 @@ Points to notice:
 
 - A compaction deletes nothing. It removes entries from the computed list only. The span is stated in `covers`, in event sequence numbers, so a second compaction whose span contains the first summary (compact.py docstring: "A second compaction finds the first summary in its middle and folds it in") works: the first summary sorts at `(from_seq, 0)`, which lies inside the second span.
 - A withdrawn range is applied by `gone`. The events stay in the log and in the call view's detailed mode.
-- `reply_spoken` replaces the model's text by what the caller heard, which is what the current code does with `replace()` at webhook.py:790-795. The original stays in `model_reply`.
+- `reply_spoken` replaces the model's text by what the caller heard, which is what the current code does with `replace()` at webhook.py:841-847. The original stays in `model_reply`.
 - The split of head and tail is still decided by `harness/compact.py:split` when the compaction is made. The fold only applies the result. So `compact.py` does not change.
 - `tool_message` renders the outcome into the model's wording (below).
 
@@ -342,7 +342,7 @@ def pending_approvals(events: list[Event]) -> list[Approval]:
     ]  # cause = the tool_outcome
 ```
 
-Two choices to flag. First, compaction does not appear: an approval opened before a compaction is still pending after it, which is the fix for 1.4. Second, an approval whose causing tool outcome was withdrawn (the turn failed) is excluded, which keeps today's behaviour. If the owner prefers it to stay pending, drop the last condition.
+Since #49 an `add_person` approval is opened with status `ready`, and a newer undecided `add_person` approval replaces an older one (the tail of `pending_approvals`, operator.py:220-256). The fold applies the same rule by order of `approval_opened` events, with no extra event type. Two choices to flag. First, compaction does not appear: an approval opened before a compaction is still pending after it, which is the fix for 1.4. Second, an approval whose causing tool outcome was withdrawn (the turn failed) is excluded, which keeps today's behaviour. If the owner prefers it to stay pending, drop the last condition.
 
 `Operator.decide` then closes the approval by appending `approval_closed` first, under the chat lock in `harness/api.py` (`_chat_lock`), and then does the write. If the process dies between the two, resume sees a closed approval with no result: it must be treated as `unknown` and shown to the operator, never redone. That is the same rule as for tools.
 
@@ -362,7 +362,7 @@ def replay(events: list[Event], webhook_id: str) -> Replay:
     return Replay.CANNOT_CONTINUE if started_a_row else Replay.RETRY
 ```
 
-Today (`_earlier_reply`, webhook.py:588-611) the saved reply is sent again, and a retry of a turn that saved a tool's row and never replied gets the fixed line and a hang up (`mark_started` is called only before the first row is saved, webhook.py:708-713). This fold is stricter: any `tool_requested` after the webhook counts, including a read-only `lookup_account` that saved nothing. That is the safer side and is open question 4. A retry of a turn that had not yet requested a tool is simply run. It covers every webhook of the call, not only the newest, because the lookup is by id across the stream. The unique index (2.1) makes the first step safe across processes: a second `webhook_received` insert for the same id fails, and the loser reads the existing event and applies this fold instead of racing. On `RETRY` the turn reuses the existing `webhook_received` event and does not append another.
+Today (`_earlier_reply`, webhook.py:631-654) the saved reply is sent again, and a retry of a turn that saved a tool's row and never replied gets the fixed line and a hang up (`mark_started` is called only before the first row is saved, webhook.py:756-761). This fold is stricter: any `tool_requested` after the webhook counts, including a read-only `lookup_account` that saved nothing. That is the safer side and is open question 4. A retry of a turn that had not yet requested a tool is simply run. It covers every webhook of the call, not only the newest, because the lookup is by id across the stream. The unique index (2.1) makes the first step safe across processes: a second `webhook_received` insert for the same id fails, and the loser reads the existing event and applies this fold instead of racing. On `RETRY` the turn reuses the existing `webhook_received` event and does not append another.
 
 `_SeenIds` can stay as a fast path in front. It is no longer the thing correctness depends on.
 
@@ -377,7 +377,7 @@ def resume(events: list[Event]) -> list[Event]:
     return closing
 ```
 
-The agent applies `resume()` when it is built, in the place `unanswered_tool_calls` is used today (agent.py:119-121). A crash mid-tool is never retried; the result is recorded as `unknown` and handled as #44 does. A turn that crashed before any tool request needs nothing: the next webhook sees `webhook_received` without `webhook_replied` and `replay` says `RETRY`.
+The agent applies `resume()` when it is built, in the place `unanswered_tool_calls` is used today (agent.py:160-162). A crash mid-tool is never retried; the result is recorded as `unknown` and handled as #44 does. A turn that crashed before any tool request needs nothing: the next webhook sees `webhook_received` without `webhook_replied` and `replay` says `RETRY`.
 
 ### 3.7 Forking
 
@@ -409,18 +409,18 @@ from public.event where type = 'model_reply' group by stream;
 select count(*) from public.event where type = 'compaction' and stream = $1;
 ```
 
-`Agent._measured` (agent.py:114, 194, 299-303) can be recomputed from the newest `model_reply.usage` plus the estimate for later messages, instead of living only in memory.
+Per-turn latency is already stored by `phone/timing.py` in the `turn_timing` table (numbers only, no transcript), so the event log does not need to duplicate it; it only adds `cause` links if the owner wants a timing row tied to an event. `Agent._measured` (agent.py:155, 239, 348-352) can be recomputed from the newest `model_reply.usage` plus the estimate for later messages, instead of living only in memory.
 
 ## 4. Performance
 
-What costs time today (1.2 item 7): about five full reads of a call per turn, each a new connection (memory.py:181-196 opens one per write and per read). For a 30 minute call that means 30 turns times five reads of up to a few hundred rows. This is not a problem at demo scale and has not been measured to be one.
+What costs time today (1.2 item 7): about five full reads of a call per turn, each a new connection (memory.py:183-198 opens one per write and per read). For a 30 minute call that means 30 turns times five reads of up to a few hundred rows. This is not a problem at demo scale and has not been measured to be one.
 
 What the log changes:
 
 1. **Append, never rewrite.** Compaction writes one small `compaction` event (a summary and two numbers), not a full copy of the history. `replace()` today writes the whole remaining list, up to the 50 KB ceiling, each time. That write amplification goes away.
 2. **Read only what you need.** `call_state` is one indexed query. `messages` reads events after the newest snapshot (below).
 3. **Snapshots.** Every 50 events, and always right after a compaction, the writer appends a `fold_snapshot` event with the folded message list and state as of that `seq`. A fold starts from the newest snapshot and applies only later events. The compaction event is already a natural snapshot: a fold may start at the newest compaction if no `withdrawn` range reaches back across it. Snapshots are a cache: deleting them changes speed, never the answer, which is a test (6.4).
-4. **Incremental fold in memory.** A per-call cache keyed by `(stream, last_seq)` keeps the folded list. Under the per-call lock (webhook.py:169, 577) one process is the only writer, so after its own append it updates the cached fold with the one new event. A turn checks `select max(seq)` (one row) to be sure nobody else appended; if so it refolds from its last known `seq`. With several servers the lock must become a database advisory lock first (webhook.py:166-168 already says so); the cache then still works, because the `max(seq)` check does not assume one process.
+4. **Incremental fold in memory.** A per-call cache keyed by `(stream, last_seq)` keeps the folded list. Under the per-call lock (webhook.py:168, 617) one process is the only writer, so after its own append it updates the cached fold with the one new event. A turn checks `select max(seq)` (one row) to be sure nobody else appended; if so it refolds from its last known `seq`. With several servers the lock must become a database advisory lock first (webhook.py:165-167 already says so); the cache then still works, because the `max(seq)` check does not assume one process.
 5. **Fewer round trips per turn.** Group the events of one model step into one transaction (`model_reply` plus its `tool_requested` events), one for the tool outcomes, one for the turn end (`reply_spoken`, `state_changed`, `webhook_replied`). Three commits per turn instead of one per message plus one per state. The crash property is kept: each commit is a point the resume rule understands.
 
 Rough numbers, labelled estimates. A 30 minute call, 30 caller turns:
@@ -484,7 +484,7 @@ The steps are in order; each names its negative test (a test that fails if the c
 - `call_end.py`: `read_state` and `mark_state_ended` use `call_state` and append `state_changed`.
 - `call_summary.py`: today it takes the state it is given and rows from other tables (call_summary.py:104-109) and does not read messages; it keeps doing so. It gains nothing until step 5.
 - Web UI: `web/src/lib/callView.ts` and `calls.ts` keep the same JSON shape from `get_call`; only the Python behind it changes.
-- Tests: the JSONL tests keep working through `JsonlEventLog`. `tests/harness/test_sessions.py`, `test_compaction.py` and `test_call_stages.py` get fold equality checks. `tasks/checks.py` calls `JsonlSession._records()` directly (tasks/checks.py:1055); that goes through the wrapper until step 5.
+- Tests: the JSONL tests keep working through `JsonlEventLog`. `tests/harness/test_sessions.py`, `test_compaction.py` and `test_call_stages.py` get fold equality checks. `tasks/checks.py` calls `JsonlSession._records()` directly (tasks/checks.py:1050); that goes through the wrapper until step 5.
 
 ## 6. Risks and trade-offs
 
@@ -563,7 +563,7 @@ seq  type                body
 31   webhook_replied     w4                                                  [17]
 ```
 
-The compaction at seq 18 happens before the user turn is added, as `run_stream` calls `_maybe_compact` first (agent.py:249-251). At that point the history is six messages: u1 (seq 3), a1 (4), u2 (8), a2 (9), u3 (13), a3 (14). `compact.split` keeps `[u1, a1]` and `[a3]` and summarises `[u2, a2, u3]`, which is seq 8 to 13.
+The compaction at seq 18 happens before the user turn is added, as `run_stream` calls `_maybe_compact` first (agent.py:296-298). At that point the history is six messages: u1 (seq 3), a1 (4), u2 (8), a2 (9), u3 (13), a3 (14). `compact.split` keeps `[u1, a1]` and `[a3]` and summarises `[u2, a2, u3]`, which is seq 8 to 13.
 
 When the retry of `w4` arrives, `replay` finds `webhook_received` at seq 17, no `webhook_replied`, and no `tool_requested` after it: the answer is `RETRY`, so the turn runs again under the same webhook event and appends seq 22 onward. It does not append a second `webhook_received`.
 
@@ -590,7 +590,7 @@ A straight answer for a small demo codebase, given it is the owner's decision.
 
 What to do instead, in order:
 
-1. Finish `tool-outcomes` as designed. Its seven outcomes and the `unknown` result on resume are the part of this design with the clearest payoff, and they are useful without a log.
+1. Tool outcomes are already merged (#44). Its seven outcomes and the `unknown` result on resume were the part of this design with the clearest payoff, and they work without a log; the event log only has to record them.
 2. Fix the approval problem on its own, in one small PR: keep opened approvals out of the compactable span (for example, a `pinned` flag on the tool message that `compact.split` will not cut into), or store approvals in a small table. Negative test: "an approval opened before a compaction is still pending after it". This is the one claim that cost something real.
 3. If the owner wants the "what did the model see" answer, do step 5's recording part alone: a small append-only `model_request` table with the parts and the digest. That is a day of work and needs no fold.
 4. Do steps 1 and 2 of the migration (the table and the dual write) only when there is a second reason: several servers, real call volume, or a need to prove the record to an outside party. Then the rest follows in order.

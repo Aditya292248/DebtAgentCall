@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for looking at DebtAgentCall. This project is a compliance-first debt-collection voice agent, built so that the rules around a call are easy to read, test and trust. Please read the compliance section below before changing anything near a call.
+Thanks for looking at DebtAgentCall. This project is a collection agent that puts compliance first, built so that the rules around a call are easy to read, test and trust. Please read the compliance section below before changing anything near a call.
 
 All data in the repository is made up. Never add real names, phone numbers, account numbers or recordings to code, tests, issues or pull requests.
 
@@ -27,7 +27,7 @@ npx supabase start
 npx supabase migration up
 ```
 
-The first start also loads `supabase/seed.sql`. `npx supabase db reset` wipes the local database and loads the seed again. Never run migrations against a hosted project that holds real data.
+A fresh start is an empty database. `uv run seed-demo` loads made-up people from `supabase/demo_seed.sql` when you want them (it refuses a database that holds anyone else). `npx supabase db reset` rebuilds the local database empty and **deletes everything in it**, so run it only on a database you can lose. Tests never use this database: they create and use their own `debtagentcall_test` and abort unless the name ends in `_test`. Never run migrations against a hosted project that holds real data.
 
 ## Check your work
 
@@ -54,7 +54,7 @@ npm test
 npm run build
 ```
 
-Other commands (`uv run serve`, `uv run api`, `uv run dialer --dry-run`, `uv run audit-verify`, `uv run demo ...`) are described in [README.md](README.md). Commands that call a real model say so there; use them only when you need them.
+Other commands (`uv run serve`, `uv run api`, `uv run dialer --dry-run`, `uv run audit-verify`, `uv run demo ...`) are described in [docs/reference.md](docs/reference.md#commands). Commands that call a real model say so there; use them only when you need them.
 
 ### Windows notes
 

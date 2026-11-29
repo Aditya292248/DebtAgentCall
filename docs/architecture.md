@@ -1,6 +1,6 @@
 # Architecture
 
-DebtAgentCall is a voice agent that phones people about debts, built so that the model talks and the code decides. A person at a text box (the operator) asks for a call; plain Python checks decide whether the call may be placed; AgentPhone does the speech-to-text and text-to-speech; and on every turn of the call, code, not the model, decides what stage the call is in, whether a sentence may be spoken, and whether a tool may run. The model writes the words in the one stage where it is allowed to talk, and every sentence it writes is checked before the caller hears it. Everything is stored in Postgres (a local Supabase), and every compliance decision is written to an append-only, hash-chained audit log. All data in the repository is made up.
+DebtAgentCall is a collection agent that phones people about unpaid accounts, built so that the model talks and the code decides. A person at a text box (the operator) asks for a call; plain Python checks decide whether the call may be placed; AgentPhone does the speech-to-text and text-to-speech; and on every turn of the call, code, not the model, decides what stage the call is in, whether a sentence may be spoken, and whether a tool may run. The model writes the words in the one stage where it is allowed to talk, and every sentence it writes is checked before the caller hears it. Everything is stored in Postgres (a local Supabase), and every compliance decision is written to an append-only, hash-chained audit log. All data in the repository is made up.
 
 This page describes what the code does today. For the rule-by-rule list and the limits of each rule, see [compliance.md](compliance.md). Nothing here is legal advice.
 
@@ -64,7 +64,7 @@ flowchart LR
 | `dialer/` | `service.py` (`dial_one`, `dial_queue`, `plan_queue`), `cli.py` (`uv run dialer`), `reconcile.py` (`uv run reconcile`). The only code that asks AgentPhone to place a call. No model. |
 | `model/` | `chat()` and `chat_stream()` over any OpenAI-compatible endpoint (`openai_compatible.py`), `provider.py` (settings from `.env`), and `fake.py` (a scripted model for tests and demos). |
 | `sim/` | A fake AgentPhone: `agentphone_sim.py` plays a scripted caller (YAML in `sim/scripts/`) against the webhook, with real signatures. |
-| `supabase/migrations/` | The schema, one file per feature, plus `supabase/seed.sql` (twelve made-up debtors and call history that trip one check each). |
+| `supabase/migrations/` | The schema, one file per feature. Next to it, `supabase/local_dev.sql` (loaded on a local start: read access for the web app, no people) and `supabase/demo_seed.sql` (nine made-up debtors and call history that trip one check each, loaded only by `uv run seed-demo`). |
 | `web/` | The React app: debtor list with "Ready to call" or "Can't call", the operator chat with approval cards, the audit log with a chain check. It never decides anything itself: badges come from `/api/precall`. |
 | `tasks/` | The `uv run` commands: `verify`, `demo`, `accept`, `serve`, `audit-verify`. `checks.py` holds the demos and acceptance checks. |
 | `instructions/`, `skills/` | The model's prompts (system, one per stage, operator, subagent) and five short playbooks (hardship, angry caller, and so on). Plain Markdown, re-read every turn. |
@@ -121,7 +121,7 @@ AgentPhone POSTs every caller turn to `/webhooks/agentphone` (`phone/webhook.py`
 
 1. **Signature.** `phone.signing.verify` checks an HMAC-SHA256 over `"{timestamp}.{raw_body}"` against `AGENTPHONE_WEBHOOK_SECRET`, on the raw bytes, and refuses a timestamp more than five minutes from now. A missing secret refuses everything (fail closed). Failures return 401 before any JSON is parsed.
 2. **Dedupe.** If the `X-Webhook-ID` was answered before, the same reply is sent back with no model call. Recent ids are kept in memory; on a staged call the id and its reply are also saved with the call state, so a retry after a restart gets the saved reply. A retry of a turn that saved a tool row and then died before replying is not run again: fixed line, hang up, error logged.
-3. **Stop triggers, before the model.** `compliance.triggers.detect` runs on what the caller said. If a lawyer, bankruptcy, a death, "stop calling", a dispute, a recording objection or a wrong number is found, the webhook saves the flag (and, for "stop calling", sets `phone.revoked_at`; for a verified dispute, marks the debt `disputed`) and one audit row in one transaction, moves the call to `STOPPED`, speaks the trigger's fixed close and hangs up. If the save fails, the close and hang-up still happen and an error is logged: the call never continues because a write failed.
+3. **Stop triggers, before the model.** `compliance.triggers.detect` runs on what the caller said. If "stop calling", a dispute, a recording objection or a wrong number is found, the webhook saves the flag (and, for "stop calling", sets `phone.revoked_at`; for a verified dispute, marks the debt `disputed`) and one audit row in one transaction, moves the call to `STOPPED`, speaks the trigger's fixed close and hangs up. If the save fails, the close and hang-up still happen and an error is logged: the call never continues because a write failed.
 
 Turns of the same call take a per-call lock, so two webhooks cannot read the same state.
 
@@ -175,13 +175,13 @@ After every turn the webhook saves the `CallState` (stage, verified, disclosed, 
 
 ## Data model
 
-Tables are in `supabase/migrations/`. Row level security is on for every table; the server connects as the database owner, and the web app reads with the anon key only from the five tables the end of `supabase/seed.sql` opens up for local development (`debtor`, `phone`, `debt`, `audit_event` and `payment`, which the balance function reads).
+Tables are in `supabase/migrations/`. Row level security is on for every table; the server connects as the database owner, and the web app reads with the anon key only from the five tables `supabase/local_dev.sql` opens up for local development (`debtor`, `phone`, `debt`, `audit_event` and `payment`, which the balance function reads).
 
 | Table | Holds | Written by |
 | --- | --- | --- |
 | `debtor`, `phone`, `debt` | The person, each number with its consent record (`consent_at`, `revoked_at`, `line_type`), and the debt (`creditor`, `balance_cents` as placed, `status`: active, disputed, paused or closed). | Seed; `harness/bills.py` on confirm. `phone.revoked_at` and `debt.status` also change from stop triggers, `log_dispute` and the operator's `record_stop` (`harness/db.py`, `harness/call_tools.py`). |
 | `call_attempt` | One row per call placed, answered or not: outcome, `connected`, `conversation_with_debtor`, `ended_at`, `end_source`, AgentPhone call id. The 7-in-7 rule counts these. | `dialer/service.py` (insert, then `placed` and refusals); `phone/call_end.py` (the end). |
-| `flags` | Facts that stop calls: `cease`, `opt_out_phone`, `dnc`, `attorney`, `bankruptcy`, `deceased`. | Stop triggers on a live call; the operator's `record_stop`; the seed. Nothing removes a flag. |
+| `flags` | Facts that stop calls: `cease`, `opt_out_phone`, `dnc`. The table also allows older kinds, which the code no longer reads or writes. | Stop triggers on a live call; the operator's `record_stop`; the seed. Nothing removes a flag. |
 | `audit_event` | Every compliance decision. Append-only and hash-chained (below). | `compliance/audit.py: record`, called by the dialer, the webhook, the call tools, the operator, bills and call end. |
 | `call_message` | A call's saved history and state, one row per record (`session`, `message`, `compaction`, `state`). The operator chat's history too, under `chat:<id>`. | `harness/memory.py` (`PostgresSession`). |
 | `payment_plan`, `callback`, `dispute`, `escalation` | What the call tools save. A plan is `approved` or `pending`. A dispute from an unverified caller is kept with `verified = false` for a person to review. | `harness/call_tools.py`; the operator's `schedule_callback` also writes `callback` (`harness/operator_reads.py`); stop triggers write `dispute` (`harness/db.py`). |

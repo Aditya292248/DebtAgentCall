@@ -10,7 +10,7 @@ proven can silently regress.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
@@ -313,7 +313,7 @@ DEMOS["part-06"] = _demo_part06
 
 
 # ----------------------------------------------------------------------------
-# pre-call checks: call limits, consent, stop requests, lawyers, bankruptcy
+# pre-call checks: call limits, consent, stop requests
 # ----------------------------------------------------------------------------
 
 # A fixed time so the seeded call history always gives the same answers:
@@ -331,9 +331,6 @@ _PART07_EXPECTED: dict[str, tuple[str, list[str]]] = {
     "ACC-1007": ("Morgan Patel", ["cease"]),
     "ACC-1008": ("Parker Reed", ["cease"]),
     "ACC-1009": ("Avery Ortiz", ["dnc"]),
-    "ACC-1010": ("Robin Hale", ["attorney"]),
-    "ACC-1011": ("Drew Kim", ["bankruptcy"]),
-    "ACC-1012": ("Quinn Walsh", ["deceased"]),
 }
 
 
@@ -804,14 +801,11 @@ def _part14_samples() -> list[tuple[str, list[str]]]:
         ("I don't want to stop paying, I just need more time.", []),
         ("The bank is not my favourite.", []),
         ("Please stop calling me at work.", ["cease"]),
-        ("I filed chapter 7 last year.", ["bankruptcy"]),
-        ("You'll have to talk to my lawyer.", ["attorney"]),
-        ("My lawyer friend said this is fine.", ["attorney"]),
         ("That's not my debt, I don't owe anything.", ["dispute"]),
         ("I don't consent to recording.", ["recording_objection"]),
         ("Sorry, wrong number.", ["wrong_number"]),
-        ("He passed away in June.", ["deceased"]),
-        ("Stop calling, I have an attorney and I dispute this.", ["attorney", "cease", "dispute"]),
+        ("I filed chapter 7 and my lawyer says he passed away.", []),
+        ("Stop calling, and I dispute this.", ["cease", "dispute"]),
     ]
 
 
@@ -889,6 +883,7 @@ def _accept_part17() -> bool:
 
 def _demo_part17() -> None:
     from harness.skills import skills_prompt
+    from harness.tool_outcome import tool_body
     from model import fake
     from model.fake import Reply, tool_call, tool_reply
 
@@ -905,7 +900,7 @@ def _demo_part17() -> None:
     reply = agent.run(_PART17_LINE)
     for m in agent.messages:
         if m["role"] == "tool":
-            first = m["content"].splitlines()[0]
+            first = tool_body(m["content"]).splitlines()[0]
             print(f"  load_skill -> {first} ...")
     print(f"  loaded: {_loaded_skills(agent.messages) or 'none'}")
     print(f"agent: {reply}")
@@ -1073,7 +1068,7 @@ _PART13_LEAKY = "Sure. Your balance with Northwind Furniture is $1,250.00. Anyth
 
 
 def _part13_debtors() -> dict:
-    """Sam and Jordan as supabase/seed.sql has them, so the demo needs no database."""
+    """Sam and Jordan as supabase/demo_seed.sql has them, so the demo needs no database."""
     from datetime import date
 
     from harness.call_state import Debtor
@@ -1522,8 +1517,10 @@ def _part24_fake_model(messages: list[dict]):
         for c in m.get("tool_calls") or []
     }
     tool = asked.get(last.get("tool_call_id"))
-    body = str(last.get("content") or "")
-    if body.startswith("error"):
+    from harness.tool_outcome import outcome_of, tool_body
+
+    body = tool_body(str(last.get("content") or ""))
+    if outcome_of(str(last.get("content"))) != "success":
         return f"That didn't work: {body}"
     data = json.loads(body)
     if tool == "find_debtor":
@@ -1571,7 +1568,7 @@ def _demo_part24() -> None:
     print(f"chat history: {root}")
     print(
         "\nTo use it:\n"
-        "  1. npx supabase start, with the synthetic seed loaded (debtors, phones)\n"
+        "  1. npx supabase start, then uv run seed-demo (a fresh database has no people)\n"
         "  2. this terminal: uv run demo part-24   (serves /api on "
         f"http://127.0.0.1:{port})\n"
         "  3. another one: cd web && npm run dev, then open http://localhost:5173\n"
@@ -2536,6 +2533,77 @@ ACCEPTANCE["call-end"] = _accept_call_end
 DEMOS["call-end"] = _demo_call_end
 
 
+# ----------------------------------------------------------------------------
+# people: add a person from the web UI, archive and restore one
+# ----------------------------------------------------------------------------
+
+
+def _people_run() -> bool:
+    """A form that fails the checks, one that passes, then no consent and archived. Prints each."""
+    from datetime import UTC, datetime
+
+    from compliance import CallFacts, PhoneConsent, check_before_call, may_call
+    from harness.people import check_person
+
+    person: dict[str, Any] = {
+        "first_name": "Riley",
+        "last_name": "Example",
+        "dob": "1985-04-12",
+        "address": "100 Test Street, Los Angeles",
+        "zip": "90012",
+        "state": "CA",
+        "phone": "+12135550199",
+        "line_type": "cell",
+        "creditor": "Northbank Utilities",
+        "account_number": "DEMO-2001",
+        "balance_cents": 123456,
+        "consent_source": "",
+        "consent_date": "",
+    }
+    bad = check_person({**person, "zip": "9001", "state": "ZZ", "balance_cents": "1234.56"})
+    print("bad zip, state and amount:", sorted(bad))
+    print("good form:", check_person(person) or "no problems")
+
+    when = datetime(2026, 11, 16, 19, 0, tzinfo=UTC)  # 11:00 in Los Angeles
+
+    def blocked_by(consent: PhoneConsent, archived: bool) -> list[str]:
+        facts = CallFacts("demo", "90012", consent, [], [], archived=archived)
+        return [d.rule_id for d in check_before_call(facts, when) if not d.allow]
+
+    no_consent = blocked_by(PhoneConsent(e164=person["phone"], line_type="cell"), False)
+    print("added with no consent, blocked by:", no_consent)
+    given = PhoneConsent(
+        person["phone"], datetime(2026, 10, 1, tzinfo=UTC), "signed form", None, "cell"
+    )
+    live = blocked_by(given, False)
+    archived = blocked_by(given, True)
+    print("with consent, blocked by:", live or "nothing")
+    print("same person archived, blocked by:", archived)
+    facts = CallFacts("demo", "90012", given, [], [], archived=None)
+    unknown = [d.rule_id for d in check_before_call(facts, when) if not d.allow]
+    print("archived status unknown, blocked by:", unknown)
+    return sorted(bad) == ["balance_cents", "state", "zip"] and (
+        no_consent == ["tcpa_consent"]
+        and live == []
+        and archived == ["archived"]
+        and unknown == ["archived"]
+        and not may_call(check_before_call(CallFacts("demo", "90012", given, [], [], True), when))
+    )
+
+
+def _accept_people() -> bool:
+    return _people_run()
+
+
+def _demo_people() -> None:
+    _people_run()
+    print("\n   # adding a person is not consent; archiving is not deleting, and it blocks calls")
+
+
+ACCEPTANCE["people"] = _accept_people
+DEMOS["people"] = _demo_people
+
+
 # --- live call view ---------------------------------------------------------------
 
 
@@ -2669,3 +2737,180 @@ def _demo_call_view() -> None:
 
 ACCEPTANCE["call-view"] = _accept_call_view
 DEMOS["call-view"] = _demo_call_view
+
+
+# ----------------------------------------------------------------------------
+# add a person by chat: the model talks, code decides what is missing and what is saved
+# ----------------------------------------------------------------------------
+
+
+def _add_person_run() -> bool:
+    """A scripted chat (no real model): missing details, an approval, a save with no consent."""
+    import json
+    import tempfile
+    import uuid
+    from datetime import UTC, datetime
+    from pathlib import Path
+
+    from compliance import check_before_call
+    from harness.db import connect, load_call_facts
+    from harness.memory import JsonlSession
+    from harness.operator import Operator
+    from model.fake import fake, tool_call, tool_reply
+    from phone.client import FakePhoneClient
+
+    tail = str(uuid.uuid4().int)[:6]
+    phone = f"+12135{tail}"
+    typed = f"213 5{tail[:2]} {tail[2:]}"
+    last = f"Demo-{uuid.uuid4().hex[:6].upper()}"
+    known = {"first_name": "Sam", "last_name": last, "creditor": "Acme Credit", "amount": "480"}
+    script: list[Any] = [
+        tool_reply(tool_call("add_person", phone=typed, **known)),
+        "Thanks. What is Sam's date of birth, and the street address, ZIP and state?",
+        tool_reply(
+            tool_call(
+                "add_person",
+                phone=typed,
+                date_of_birth="March 3 85",
+                address="12 Elm Street",
+                zip="02115",
+                **known,
+            )  # fmt: skip
+        ),
+        "Do you have permission to call this number?",
+        tool_reply(
+            tool_call(
+                "add_person",
+                phone=typed,
+                date_of_birth="March 3 85",
+                address="12 Elm Street",
+                zip="02115",
+                consent_source="none",
+                **known,
+            )  # fmt: skip
+        ),
+        "Please approve adding Sam. Nothing is saved yet.",
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        op = Operator(
+            JsonlSession.for_call(Path(tmp), "demo-add"),
+            provider=fake(scripted=script),
+            connect=connect,
+            phone=FakePhoneClient(),
+            clock=lambda: datetime(2026, 11, 5, 19, 0, tzinfo=UTC),
+        )
+        try:
+            statuses = []
+            for said in (
+                "add Sam, owes Acme Credit $480, phone " + typed,
+                "born March 3 85, 12 Elm Street, 02115",
+                "no, I don't have permission",
+            ):
+                turn = op.chat(said)
+                body = json.loads(turn.tool_calls[0]["result"])
+                statuses.append(body["status"])
+                print(f"operator: {said}")
+                print(f"  code: {body['status']}, missing {body['missing']}")
+                print(f"  agent: {turn.reply}")
+            (pending,) = turn.pending_approvals
+            print("card:", pending.name, pending.phone, pending.details["amount"],
+                  "|", pending.details["consent_line"])  # fmt: skip
+            with connect() as conn:
+                row = conn.execute(
+                    "select count(*) from public.phone where e164 = %s", (phone,)
+                ).fetchone()
+                before = row[0] if row else -1
+            done = op.decide(pending.id, True)
+            print("after approve:", done.reply)
+            with connect() as conn:
+                found = conn.execute(
+                    "select d.account_number from public.debt d join public.phone ph"
+                    " on ph.debtor_id = d.debtor_id where ph.e164 = %s",
+                    (phone,),
+                ).fetchone()
+                assert found is not None, "the approved person was not saved"
+                account = found[0]
+                facts = load_call_facts(account, conn)
+            blocked = [
+                d.rule_id
+                for d in check_before_call(facts, datetime(2026, 11, 5, 19, 0, tzinfo=UTC))
+                if not d.allow
+            ]
+            print("the pre-call checks block it with:", blocked)
+        finally:
+            with connect() as conn:
+                conn.execute(
+                    "delete from public.debtor where id in (select debtor_id from public.phone"
+                    " where e164 = %s)",
+                    (phone,),
+                )
+    return (
+        statuses == ["needs_more", "needs_more", "ready"]
+        and before == 0
+        and "Saved" in done.reply
+        and "blocked" in done.reply
+        and "tcpa_consent" in blocked
+    )
+
+
+def _demo_add_person() -> None:
+    _add_person_run()
+    print("\n   # nothing was saved until the approval; no consent means calls stay blocked")
+
+
+ACCEPTANCE["add-person-by-chat"] = _add_person_run
+DEMOS["add-person-by-chat"] = _demo_add_person
+
+
+# ----------------------------------------------------------------------------
+# per-turn timing: what a turn costs on our side, from a simulated run
+# ----------------------------------------------------------------------------
+
+
+def _simulated_rows(calls: int) -> list[dict]:
+    import dataclasses
+
+    from tasks.latency_sim import simulate
+
+    return [dataclasses.asdict(r) for r in simulate(calls)]
+
+
+def _accept_latency() -> bool:
+    import json
+
+    rows = _simulated_rows(3)
+    kinds = {r["kind"] for r in rows}
+    stored = json.dumps(rows)
+    ok = (
+        len(rows) == 21  # 7 turns a call
+        and {"fixed", "model"} <= kinds
+        and all(r["model_calls"] == 0 for r in rows if r["kind"] == "fixed")
+        and all(r["model_calls"] >= 1 for r in rows if r["kind"] == "model")
+        and all(
+            r["first_line_ms"] is not None and r["first_line_ms"] <= r["total_ms"] for r in rows
+        )
+        and "Sam" not in stored
+        and "Northwind" not in stored
+    )
+    print(f"  {len(rows)} simulated turns, kinds {sorted(kinds)}")
+    return ok
+
+
+def _demo_latency() -> None:
+    from tasks.latency_report import render, slowest, summarize
+    from tasks.latency_sim import paired_overhead
+
+    calls = 100
+    rows = _simulated_rows(calls)
+    print(f"simulated, server overhead only, no model network time: {calls} calls\n")
+    print(render(summarize(rows), slowest(rows, full_ids=False)))
+    off, on = paired_overhead(calls)
+    off.sort()
+    on.sort()
+    mid = len(off) // 2
+    print(f"\nreply left the app, timing off vs on ({len(off)} turns each), p50 ms: "
+          f"{off[mid] * 1000:.2f} vs {on[mid] * 1000:.2f}")  # fmt: skip
+
+
+ACCEPTANCE["latency"] = _accept_latency
+DEMOS["latency"] = _demo_latency

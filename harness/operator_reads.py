@@ -8,7 +8,7 @@ nothing. The writes are:
   - ``insert_note`` and ``insert_callback``, which the operator runs only after
     the person approves (``add_note``, ``schedule_callback``);
   - ``record_stop``, which needs no approval because it can only ever mean
-    fewer calls: a cease, attorney or bankruptcy flag, or a dispute.
+    fewer calls: a cease flag, or a dispute.
 
 There is deliberately no way here, or in any operator tool, to remove a flag,
 record consent, change a balance or delete anything. Notes and payments are
@@ -22,7 +22,7 @@ their last four digits, in plain fields and inside audit evidence alike.
 through ``compliance.check_before_call`` with the facts the dialer loads, stops
 at the first moment every rule allows, and then confirms that moment with
 ``dialer.service.plan_queue``, the dialer's own dry run. A block that waiting
-can't fix (cease, consent, attorney, a disputed debt...) gives no time at all.
+can't fix (cease, consent, a disputed debt...) gives no time at all.
 """
 
 from __future__ import annotations
@@ -39,6 +39,8 @@ import psycopg
 from compliance import Flag, check_before_call, may_call
 from harness import payments as pay
 
+NO_PEOPLE = "There are no people yet. Add a person first; there is nothing to list or call."
+
 MAX_LIST = 25
 MAX_SCAN = 500  # debts looked at for one list call; past this the result says so
 MAX_AUDIT = 50
@@ -48,7 +50,7 @@ STEP = timedelta(minutes=15)
 HORIZON = timedelta(days=14)
 # Only these rules can pass later without anyone doing anything.
 TIME_RULES = frozenset({"calling_hours", "call_frequency"})
-STOP_KINDS = ("cease", "dispute", "attorney", "bankruptcy")
+STOP_KINDS = ("cease", "dispute")
 SORTS = ("balance", "last_payment", "status", "name")
 _PHONE_TEXT = re.compile(r"\+\d{8,15}")
 
@@ -227,7 +229,7 @@ def list_debtors(
     sort = (sort or "balance").strip().lower()
     if sort not in SORTS:
         raise ReadError(f"sort must be one of {', '.join(SORTS)}")
-    where, params, want = [], [], None
+    where, params, want = ["p.archived_at is null"], [], None
     for raw in filter(None, (f.strip().lower() for f in (filters or "").split(","))):
         key, _, value = raw.partition(":")
         if key == "state" and re.fullmatch(r"[a-z]{2}", value):
@@ -269,7 +271,7 @@ def list_debtors(
         if want:
             item["blocked_by"] = _blocking(checks[r["debtor_id"]][1])
         shown.append(item)
-    return {
+    result: dict[str, Any] = {
         "sort": sort,
         "filters": filters or "",
         "count": len(rows),
@@ -278,6 +280,9 @@ def list_debtors(
         "truncated": len(rows) > len(shown) or not scanned_all,
         "debtors": shown,
     }
+    if not rows and not conn.execute("select 1 from public.debt limit 1").fetchone():
+        result["note"] = NO_PEOPLE
+    return result
 
 
 ATTEMPTS_SQL = """
@@ -391,7 +396,8 @@ def portfolio_summary(
     """Totals for the whole portfolio, and payments and calls since ``since``."""
     by_status = conn.execute(
         "select d.status, count(*), coalesce(sum(d.balance_cents), 0), "
-        "coalesce(sum(public.current_balance_cents(d)), 0) from public.debt d group by 1"
+        "coalesce(sum(public.current_balance_cents(d)), 0) from public.debt d "
+        "join public.debtor p on p.id = d.debtor_id where p.archived_at is null group by 1"
     ).fetchall()
     start = since or date.min
     start_at = (
@@ -411,7 +417,9 @@ def portfolio_summary(
         (start_at, now),
     ).fetchone()
     stops = conn.execute("select kind, count(*) from public.flags group by 1 order by 1").fetchall()
+    note = {} if by_status else {"note": NO_PEOPLE}
     return {
+        **note,
         "from": since.isoformat() if since else None,
         "to": now.astimezone(tz).date().isoformat(),
         "debts": {
@@ -523,7 +531,7 @@ def insert_callback(
 def record_stop(
     conn: psycopg.Connection, r: dict[str, Any], kind: str, source: str, call_id: str
 ) -> str:
-    """Write the stop. Only adds: a flag (cease, attorney, bankruptcy) or a dispute
+    """Write the stop. Only adds: a cease flag or a dispute
     that also marks an active debt disputed. Returns what changed, for the audit row."""
     from harness.db import mark_disputed, save_dispute, save_flag
 
@@ -531,7 +539,7 @@ def record_stop(
         save_dispute(conn, call_id, r["debt_id"], "recorded by the operator", True)
         changed = mark_disputed(conn, r["debt_id"])
         return "dispute logged; debt marked disputed" if changed else "dispute logged"
-    # A cease, attorney or bankruptcy covers every debt of the debtor.
+    # A cease covers every debt of the debtor.
     save_flag(conn, Flag(kind=kind, debt_id=None, data={}, source=source), r["person_id"])
     return f"{kind} flag set for every debt of this debtor"
 
